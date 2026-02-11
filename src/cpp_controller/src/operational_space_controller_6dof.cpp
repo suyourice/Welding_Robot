@@ -33,12 +33,18 @@ namespace tum_ics_ur_robot_lli
       Kp_PID_ = 5.0 * Matrix3d::Identity();
       Kd_PID_ = 5.0 * Matrix3d::Identity();
       Ki_PID_ = 5.0 * Matrix3d::Identity();
+      
+      // Trajectory visualization (RViz)
+      traj_pose_pub_ = nh_.advertise<geometry_msgs::PoseStamped>("/desired_trajectory_pose", 10);
+      traj_path_pub_ = nh_.advertise<nav_msgs::Path>("/desired_trajectory_path", 1, true);
+      traj_path_msg_.header.frame_id = "world";
+      traj_max_points_ = 2000;
 
       // Initialize time parameters (matching Python)
       t_INIT_ = 10.0;    // Was 5.0, Python uses 10.0
-      t_LINEAR_ = 10.0;
-      t_TRACK_SLOW_ = 100.0;
-      t_TRACK_FAST_ = 100.0;  // Match Python's 40s
+      t_LINEAR_ = 30.0;
+      t_TRACK_SLOW_ = 30.0;
+      t_TRACK_FAST_ = 30.0;  // Match Python's 40s
 
       // Initialize poses
       start_track_pose_ << 0.0, -M_PI / 3.0, -M_PI + M_PI / 2.0, 0.0, 0.0, 0.0;
@@ -173,7 +179,7 @@ namespace tum_ics_ur_robot_lli
       JointState state_adj = state;
       Vector6d offset;
       offset << 0,  M_PI/2, 0, M_PI/2, 0, 0;
-      //offset << 0, 0, 0, 0, 0, 0;
+      offset << 0, 0, 0, 0, 0, 0;
 
       state_adj.q += offset;
       // Vector6d offset;
@@ -196,6 +202,8 @@ namespace tum_ics_ur_robot_lli
         
         // Also verify track position FK
         Vector3d track_pos = getEndEffectorPosition(start_track_pose_);
+
+
         ROS_WARN_STREAM("Track pose FK: " << track_pos.transpose());
         
         is_first_iter_ = false;
@@ -231,6 +239,31 @@ namespace tum_ics_ur_robot_lli
       Vector3d x_des, xdot_des, xddot_des;
       //ROS_WARN_STREAM("x_des: " << x_des.transpose() << " xdot_des: " << xdot_des.transpose() << " xddot_des: " << xddot_des.transpose());
       generateTrajectory(time.tD(), q_des, qdot_des, qddot_des, x_des, xdot_des, xddot_des);
+      
+        // Publish desired trajectory for RViz visualization
+        if (current_state_ != State::INIT)
+        {
+          geometry_msgs::PoseStamped pose_msg;
+          pose_msg.header.stamp = ros::Time::now();
+          pose_msg.header.frame_id = traj_path_msg_.header.frame_id;
+          pose_msg.pose.position.x = x_des(0);
+          pose_msg.pose.position.y = x_des(1);
+          pose_msg.pose.position.z = x_des(2);
+          pose_msg.pose.orientation.w = 1.0;
+          pose_msg.pose.orientation.x = 0.0;
+          pose_msg.pose.orientation.y = 0.0;
+          pose_msg.pose.orientation.z = 0.0;
+        
+          traj_path_msg_.header.stamp = pose_msg.header.stamp;
+          traj_path_msg_.poses.push_back(pose_msg);
+          if (traj_path_msg_.poses.size() > traj_max_points_)
+          {
+            traj_path_msg_.poses.erase(traj_path_msg_.poses.begin());
+          }
+        
+          traj_pose_pub_.publish(pose_msg);
+          traj_path_pub_.publish(traj_path_msg_);
+        }
 
       // Compute control torque
       Vector6d tau;
@@ -288,7 +321,7 @@ namespace tum_ics_ur_robot_lli
         control_space_ = ControlSpace::JOINT;
         //last_t_ = ros::Time::now().toSec();
         last_q_ = q_;
-        last_X_ = X_;
+        //last_X_ = X_;
       }
       else if (t_elapsed > t_INIT_ + t_LINEAR_ + t_TRACK_SLOW_ && 
                current_state_ == State::TRACK_SLOW)
@@ -357,7 +390,8 @@ namespace tum_ics_ur_robot_lli
 
       // Get track position in Cartesian space (compute FK for start_track_pose_)
       Vector3d track_pos_cartesian = getEndEffectorPosition(start_track_pose_);
-
+      track_pos_cartesian << -0.5, 0.0, 0.1; // Override with fixed position for testing
+      
       double omega = 2.0 * M_PI / t_TRACK_SLOW_;
       double omega_z = omega * 15.0;
       double omega_fast = 2.0 * M_PI / t_TRACK_FAST_;
@@ -392,26 +426,17 @@ namespace tum_ics_ur_robot_lli
       case State::LINEAR:
       {
 
-
-        Vector3d x_des_template;
-        x_des_template(0) = ((track_pos_cartesian - last_X_) / t_LINEAR_) * offset;
-        x_des_template(1) = ((track_pos_cartesian - last_X_) / t_LINEAR_) * offset;
-        x_des_template(2) = ((track_pos_cartesian - last_X_) / t_LINEAR_) * offset;
+        // This inverted the direction of the motion -> aka robot moved on a line upwards instead of downwards -> ends in singularity
+        //Vector3d x_des_template;
+        //x_des_template(0) = (((track_pos_cartesian - last_X_) / t_LINEAR_) * offset)(2);
+        //x_des_template(1) = (((track_pos_cartesian - last_X_) / t_LINEAR_) * offset)(1);
+        //x_des_template(2) = (((track_pos_cartesian - last_X_) / t_LINEAR_) * offset)(0);
 
         // Linear interpolation in Cartesian space to tracking start position
-        x_des = last_X_ + x_des_template;
+        //x_des = last_X_ + x_des_template;
 
-
-        // [ INFO] [1770816707.364589070]: [CART] x_des=0.250991  0.38421  1.11084 X_= 1.11084 0.250991  0.38421 delta= 0.859846 -0.133219 -0.726626
-
-        //Vector3d x_des_template;
-        //x_des_template = x_des;
-        //doents work -> needs ramp up for due to too fast joint velocity
-        // x_des(0) = x_des_template(1);
-        // x_des(1) = x_des_template(2);
-        // x_des(2) = x_des_template(0);
-
-        
+        x_des = last_X_ + ((track_pos_cartesian - last_X_) / t_LINEAR_) * offset;
+       
 
         break;
       }
@@ -435,6 +460,7 @@ namespace tum_ics_ur_robot_lli
         xdot_des(1) = circle_radius_ * omega * std::cos(theta);
         //xdot_des(2) = vertical_amplitude_ * omega_z * std::cos(omega_z * theta);
         xdot_des(2) = 0; 
+
         break;
       }
 
@@ -736,8 +762,8 @@ namespace tum_ics_ur_robot_lli
         return V_ee_w[3:]
       */
       Eigen::Matrix<double, 6, 6> J = computeJacobian(q);
-      Eigen:Matrix<double, 6, 1> V_ee_w = J * qp; // End-effector twist in world frame
-      return V_ee_w.block<3, 1>(3, 0); //
+      Eigen::Matrix<double, 6, 1> V_ee_w = J * qp; // End-effector twist in world frame
+      return V_ee_w.block<3, 1>(0, 0); //
 
       /*
       // xdot = J * qdot (linear velocity part only)

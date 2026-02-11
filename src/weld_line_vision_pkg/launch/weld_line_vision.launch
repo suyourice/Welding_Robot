@@ -1,0 +1,61 @@
+<launch>
+
+  <!-- ========================= -->
+  <!-- Webcam driver (usb_cam)  -->
+  <!-- ========================= -->
+  <node pkg="usb_cam"
+        type="usb_cam_node"
+        name="usb_cam"
+        output="screen">
+
+    <param name="video_device" value="/dev/video0"/>
+    <param name="image_width"  value="640"/>
+    <param name="image_height" value="480"/>
+    <param name="pixel_format" value="yuyv"/>
+    <param name="camera_frame_id" value="camera_optical_frame"/>
+    <param name="io_method" value="mmap"/>
+
+  </node>
+
+  <!-- ========================= -->
+  <!-- Weld line vision node    -->
+  <!-- ========================= -->
+  <node pkg="weld_line_vision"
+        type="weld_line_vision_node"
+        name="weld_line_vision"
+        output="screen">
+
+    <!-- Topics -->
+    <param name="image_topic" value="/usb_cam/image_raw"/>
+    <param name="info_topic"  value="/usb_cam/camera_info"/>
+
+    <!-- Frame donde se publica el Path -->
+    <param name="frame_id" value="camera_optical_frame"/>
+
+    <!-- Profundidad asumida (solo para webcam) -->
+    <param name="assumed_depth_m" value="0.6"/>
+
+    <!-- Muestreo de la línea -->
+    <param name="step_u" value="6"/>
+    <param name="min_red_pixels" value="25"/>
+
+    <!-- HSV rojo (OpenCV) -->
+    <param name="h1_low"  value="0"/>
+    <param name="h1_high" value="10"/>
+    <param name="h2_low"  value="170"/>
+    <param name="h2_high" value="179"/>
+    <param name="s_low"   value="80"/>
+    <param name="v_low"   value="80"/>
+
+    <!-- ROI (0 = usar toda la imagen) -->
+    <param name="roi_x" value="0"/>
+    <param name="roi_y" value="0"/>
+    <param name="roi_w" value="0"/>
+    <param name="roi_h" value="0"/>
+
+    <!-- Morfología -->
+    <param name="morph_ksize" value="5"/>
+
+  </node>
+
+</launch>

@@ -1,5 +1,5 @@
-#ifndef UR_ROBOT_LLI_OPERATIONAL_SPACE_CONTROLLER_6DOF_H
-#define UR_ROBOT_LLI_OPERATIONAL_SPACE_CONTROLLER_6DOF_H
+#ifndef UR_ROBOT_LLI_OPERATIONAL_SPACE_CONTROLLER_6DOF_ORIENTATION_H
+#define UR_ROBOT_LLI_OPERATIONAL_SPACE_CONTROLLER_6DOF_ORIENTATION_H
 
 #include <tum_ics_ur_robot_lli/RobotControllers/ControlEffort.h>
 #include <tum_ics_ur10_controller_tutorial/AdmittanceFilter.h>
@@ -206,4 +206,4 @@ namespace tum_ics_ur_robot_lli
   } // namespace RobotControllers
 } // namespace tum_ics_ur_robot_lli
 
-#endif // UR_ROBOT_LLI_OPERATIONAL_SPACE_CONTROLLER_6DOF_H
+#endif // UR_ROBOT_LLI_OPERATIONAL_SPACE_CONTROLLER_6DOF_ORIENTATION_H

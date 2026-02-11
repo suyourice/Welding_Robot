@@ -1,4 +1,4 @@
-#include <tum_ics_ur10_controller_tutorial/operational_space_controller_6dof.h>
+#include <tum_ics_ur10_controller_tutorial/operational_space_controller_6dof_orientation.h>
 #include <tum_ics_ur_robot_msgs/ControlData.h>
 #include <Eigen/SVD>
 #include <Eigen/Geometry>

@@ -106,6 +106,32 @@ add_dependencies(my_robot_control_lli
 )
 
 ##############################################################################
+# Orientation variant library (separate because it reimplements the same class)
+##############################################################################
+
+add_library(my_robot_control_lli_orientation
+   src/simple_effort_controller.cpp
+   src/operational_space_controller_6dof_orientiation.cpp
+   src/AdmittanceFilter.cpp
+   ${MY_CTRL_INC}
+)
+target_link_libraries(my_robot_control_lli_orientation
+    ${catkin_LIBRARIES}
+    ${roscpp_LIBRARIES}
+    ${tum_ics_ur_robot_lli_LIBRARIES}
+    ${Qt5Network_LIBRARIES}
+    ${Qt5Widgets_LIBRARIES}
+    ${RTTHREADS_LIBRARIES}
+    ${TMATH_LIBRARIES}
+)
+add_dependencies(my_robot_control_lli_orientation
+    ${tum_ics_ur_robot_msgs_EXPORTED_TARGETS}
+    ${sensor_msgs_EXPORTED_TARGETS}
+    ${std_msgs_EXPORTED_TARGETS}
+    ${visualization_msgs_EXPORTED_TARGETS}
+)
+
+##############################################################################
 # Applications. Here goes your applications (using the controller class you defined in the library above)
 ##############################################################################
 
@@ -133,6 +159,27 @@ foreach(target ${APP_TARGETS})
         ${visualization_msgs_EXPORTED_TARGETS}
     )
 endforeach()
+
+##############################################################################
+# Orientation node (links against orientation library variant)
+##############################################################################
+add_executable(operational_space_controller_6dof_orientation_node
+    src/applications/operational_space_controller_6dof_orientation_node.cpp)
+target_link_libraries(operational_space_controller_6dof_orientation_node
+    my_robot_control_lli_orientation
+    ${catkin_LIBRARIES}
+    ${roscpp_LIBRARIES}
+    ${tum_ics_ur_robot_lli_LIBRARIES}
+    ${Qt5Network_LIBRARIES}
+    ${Qt5Widgets_LIBRARIES}
+    ${RTTHREADS_LIBRARIES}
+    ${TMATH_LIBRARIES})
+add_dependencies(operational_space_controller_6dof_orientation_node
+    ${tum_ics_ur_robot_msgs_EXPORTED_TARGETS}
+    ${sensor_msgs_EXPORTED_TARGETS}
+    ${std_msgs_EXPORTED_TARGETS}
+    ${visualization_msgs_EXPORTED_TARGETS}
+)
 
 ##############################################################################
 # Install

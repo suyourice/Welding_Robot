@@ -763,7 +763,7 @@ namespace tum_ics_ur_robot_lli
       */
       Eigen::Matrix<double, 6, 6> J = computeJacobian(q);
       Eigen::Matrix<double, 6, 1> V_ee_w = J * qp; // End-effector twist in world frame
-      return V_ee_w.block<3, 1>(0, 0); //
+      return V_ee_w.block<3, 1>(0, 0); // 0,0 for linear velocity -> had here 3,0 before!!!
 
       /*
       // xdot = J * qdot (linear velocity part only)

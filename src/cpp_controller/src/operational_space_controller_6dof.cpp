@@ -2,6 +2,9 @@
 #include <tum_ics_ur_robot_msgs/ControlData.h>
 #include <Eigen/SVD>
 #include <Eigen/Geometry>
+#include <tf2_ros/transform_broadcaster.h>
+#include <geometry_msgs/TransformStamped.h>
+#include <tf2_msgs/TFMessage.h>
 
 namespace tum_ics_ur_robot_lli
 {
@@ -14,6 +17,7 @@ namespace tum_ics_ur_robot_lli
           current_state_(State::INIT),
           controller_type_(ControllerType::PD),
           control_space_(ControlSpace::JOINT),
+          R_des_initialized_(false),
           model_("ur10_model")
     {
       // UR10 DH parameters (meters)
@@ -24,16 +28,23 @@ namespace tum_ics_ur_robot_lli
       d5_ = 0.1157;   // Link offset d5
       d6_ = 0.0922;   // Link offset d6
       // Initialize gain matrices
-      Kp_PD_ = 20.0 * Matrix3d::Identity();
-      Kd_PD_ = 20.0 * Matrix3d::Identity();
+      Kp_PD_ = 5.0 * Matrix3d::Identity();
+      Kp_PD_ << 5.0, 0.0, 0.0,
+                0.0, 5.0, 0.0,
+                0.0, 0.0, 500.0;
+      Kd_PD_ = 2.0 * Matrix3d::Identity();
+      Kp_rot_ = 5.0 * Matrix3d::Identity();  // Orientation proportional gain
       Kreg_PD_ = Matrix6d::Zero();
-      Kreg_PD_.block<3, 3>(0, 0) = 20.0 * Matrix3d::Identity();
-      Kreg_PD_.block<3, 3>(3, 3) = 1.0 * Matrix3d::Identity();
+      Kreg_PD_.block<3, 3>(0, 0) = 40.0 * Matrix3d::Identity();
+      Kreg_PD_.block<3, 3>(3, 3) = 5.0 * Matrix3d::Identity();
 
+      Kreg_PD_cart_ = Matrix6d::Zero();
+      Kreg_PD_cart_.block<3, 3>(0, 0) = 10.0 * Matrix3d::Identity();
+      Kreg_PD_cart_.block<3, 3>(3, 3) = 5.0 * Matrix3d::Identity();
       Kp_PID_ = 5.0 * Matrix3d::Identity();
       Kd_PID_ = 5.0 * Matrix3d::Identity();
       Ki_PID_ = 5.0 * Matrix3d::Identity();
-      
+
       // Trajectory visualization (RViz)
       traj_pose_pub_ = nh_.advertise<geometry_msgs::PoseStamped>("/desired_trajectory_pose", 10);
       traj_path_pub_ = nh_.advertise<nav_msgs::Path>("/desired_trajectory_path", 1, true);
@@ -41,16 +52,17 @@ namespace tum_ics_ur_robot_lli
       traj_max_points_ = 2000;
 
       // Initialize time parameters (matching Python)
-      t_INIT_ = 10.0;    // Was 5.0, Python uses 10.0
+      t_INIT_ = 20.0;    // Was 5.0, Python uses 10.0
       t_LINEAR_ = 30.0;
-      t_TRACK_SLOW_ = 30.0;
-      t_TRACK_FAST_ = 30.0;  // Match Python's 40s
-
+      t_TRACK_SLOW_ = 100.0;
+      t_TRACK_FAST_ = 100.0;  // Match Python's 40s
+      q0_ << 0.0, -M_PI / 2.0, 0.0, -M_PI / 2.0, 0.0, 0.0; // Starting pose for trajectory
       // Initialize poses
       start_track_pose_ << 0.0, -M_PI / 3.0, -M_PI + M_PI / 2.0, 0.0, 0.0, 0.0;
-      non_singular_pose_ << 0.0, 0.0, -M_PI / 2.0, 0.0, 0.0, 0.0;  // Match Python
+      start_track_pose_  << 0, -M_PI/2, -M_PI/2, -M_PI/2, M_PI/2, 0; 
+      non_singular_pose_ << 0.0, -M_PI / 2.0, -M_PI / 2.0, 0.0, 0.0, 0.0;  // Match Python
       // test good starting pose for following linear motion: 0, -90, -90, -90, 90, 0;
-      non_singular_pose_ << 0, -M_PI/2, -M_PI/2, -M_PI/2, M_PI/2, 0;
+      //non_singular_pose_ << 0, -M_PI/2, -M_PI/2, -M_PI/2, M_PI/2, 0;
       
       // Initialize circular trajectory parameters
       orbital_center_.setZero();
@@ -69,6 +81,7 @@ namespace tum_ics_ur_robot_lli
       X_.setZero();
       last_q_.setZero();
       last_X_.setZero();
+      R_des_w_ = Eigen::Matrix3d::Identity();
 
       // ROS Publishers
       joint_states_des_pub_ = nh_.advertise<std_msgs::Float32MultiArray>("/joint_states_des", 10);
@@ -77,7 +90,7 @@ namespace tum_ics_ur_robot_lli
       cartesian_pub_ = nh_.advertise<std_msgs::Float32MultiArray>("/cart_coor", 10);
       control_data_pub_ = nh_.advertise<tum_ics_ur_robot_msgs::ControlData>("operational_space_controller_data", 1);
       admittance_pub_ = nh_.advertise<std_msgs::Float32MultiArray>("/admittance_state", 10);
-
+      tf_pub_ = nh_.advertise<tf2_msgs::TFMessage>("/tf", 100);
       // Initialize admittance filter
       admittance_filter_ = std::make_unique<AdmittanceFilter>(nh_, "/schunk_netbox/raw");
       use_admittance_ = false;  // Disabled by default, enable via parameter
@@ -153,7 +166,7 @@ namespace tum_ics_ur_robot_lli
       ROS_WARN_STREAM("Kd_PD: \n" << Kd_PD_);
       ROS_WARN_STREAM("Kreg_PD: \n" << Kreg_PD_);
       ROS_WARN_STREAM("Time params - INIT: " << t_INIT_ << ", LINEAR: " << t_LINEAR_
-                      << ", TRACK_SLOW: " << t_TRACK_SLOW_ << ", TRACK_FAST: " << t_TRACK_FAST_);
+                      << ", TRACK_SLOW: " << t_TRACK_SLOW_ << ", TRACK_FAST: " << t_TRACK_FAST_ << ", non_singular: " << non_singular_pose_.transpose());
 
       // Initialize admittance filter
       ros::param::get(ns + "/use_admittance", use_admittance_);
@@ -178,10 +191,10 @@ namespace tum_ics_ur_robot_lli
     {
       JointState state_adj = state;
       Vector6d offset;
-      offset << 0,  M_PI/2, 0, M_PI/2, 0, 0;
+      //offset << 0,  M_PI/2, 0, M_PI/2, 0, 0;
       offset << 0, 0, 0, 0, 0, 0;
 
-      state_adj.q += offset;
+      //state_adj.q += offset;
       // Vector6d offset;
       // offset << 0,  M_PI/2, 0, M_PI/2, 0, 0;
       // state_adj.q +=  offset;
@@ -197,13 +210,17 @@ namespace tum_ics_ur_robot_lli
         X_ = getEndEffectorPosition(state_adj.q);
         last_X_ = X_;
 
+        // Latch the initial end-effector orientation as the desired (fixed) orientation
+        R_des_w_ = getEndEffectorRotation(state_adj.q);
+
+        R_des_initialized_ = true;
+
         ROS_WARN_STREAM("START [RAD]: \n" << q_start_.transpose());
         ROS_WARN_STREAM("Initial EE position X_: " << X_.transpose() << " (should be ~0.5-1.0m values)");
+        ROS_WARN_STREAM("Initial EE orientation R_des_w_:\n" << R_des_w_);
         
         // Also verify track position FK
         Vector3d track_pos = getEndEffectorPosition(start_track_pose_);
-
-
         ROS_WARN_STREAM("Track pose FK: " << track_pos.transpose());
         
         is_first_iter_ = false;
@@ -212,11 +229,12 @@ namespace tum_ics_ur_robot_lli
       // Update current state
       q_ = state_adj.q;
       //q_ -= [0, M_PI/2, 0, M_PI/2, 0, 0];
-      X_ = getEndEffectorPosition(state_adj.q);
-
+      X_ = getEndEffectorPosition(state.q);
+      
+      publishTF_raw("world", "ee_link", X_(0), X_(1), X_(2));
       // Calculate elapsed time
       double t_elapsed = time.tD() - t0_;
-      double dt = 0.002; // Assume 500Hz control loop (adjust as needed)
+      double dt = 0.02; // Assume 500Hz control loop (adjust as needed)
 
       // Update state machine
       updateStateMachine(t_elapsed);
@@ -237,9 +255,10 @@ namespace tum_ics_ur_robot_lli
       // Generate desired trajectory
       Vector6d q_des, qdot_des, qddot_des;
       Vector3d x_des, xdot_des, xddot_des;
-      //ROS_WARN_STREAM("x_des: " << x_des.transpose() << " xdot_des: " << xdot_des.transpose() << " xddot_des: " << xddot_des.transpose());
-      generateTrajectory(time.tD(), q_des, qdot_des, qddot_des, x_des, xdot_des, xddot_des);
-      
+      Eigen::Matrix3d R_des;
+      Vector3d omega_des;
+      generateTrajectory(time.tD(), q_des, qdot_des, qddot_des, x_des, xdot_des, xddot_des, R_des, omega_des);
+
         // Publish desired trajectory for RViz visualization
         if (current_state_ != State::INIT)
         {
@@ -253,14 +272,14 @@ namespace tum_ics_ur_robot_lli
           pose_msg.pose.orientation.x = 0.0;
           pose_msg.pose.orientation.y = 0.0;
           pose_msg.pose.orientation.z = 0.0;
-        
+
           traj_path_msg_.header.stamp = pose_msg.header.stamp;
           traj_path_msg_.poses.push_back(pose_msg);
           if (traj_path_msg_.poses.size() > traj_max_points_)
           {
             traj_path_msg_.poses.erase(traj_path_msg_.poses.begin());
           }
-        
+
           traj_pose_pub_.publish(pose_msg);
           traj_path_pub_.publish(traj_path_msg_);
         }
@@ -268,7 +287,13 @@ namespace tum_ics_ur_robot_lli
       // Compute control torque
       Vector6d tau;
       tau.setZero();
-
+      
+      Vector3d xdot_current = getEndEffectorVelocity(state_adj.q, state_adj.qp);
+      std_msgs::Float32MultiArray x_msg;
+      x_msg.data = {static_cast<float>(xdot_current(0)), 
+                    static_cast<float>(xdot_current(1)), 
+                    static_cast<float>(xdot_current(2))};
+      cartesian_pub_.publish(x_msg);
       if (control_space_ == ControlSpace::JOINT)
       {
         tau = jointSpaceController(state_adj, q_des, qdot_des, qddot_des, dt);
@@ -282,8 +307,8 @@ namespace tum_ics_ur_robot_lli
         ROS_INFO_STREAM_THROTTLE(0.5, "[CART] x_des=" << x_des.transpose() 
                                  << " X_=" << X_.transpose()
                                  << " delta=" << (X_ - x_des).transpose());
-        
-        tau = cartesianSpaceController(state_adj, X_, xdot_current, x_des, xdot_des, xddot_des, dt);
+        X_ = getEndEffectorPosition(q_);
+        tau = cartesianSpaceController(state_adj, X_, xdot_current, x_des, xdot_des, xddot_des, R_des, omega_des, dt);
       }
 
       // Publish debug data
@@ -305,11 +330,13 @@ namespace tum_ics_ur_robot_lli
 
       return tau;
     }
+
     bool OperationalSpaceController6DOF::stop()
     {
       ROS_WARN_STREAM("OperationalSpaceController6DOF::stop");
       return true;
     }
+
     void OperationalSpaceController6DOF::updateStateMachine(double t_elapsed)
     {
       State new_state = current_state_;
@@ -321,7 +348,7 @@ namespace tum_ics_ur_robot_lli
         control_space_ = ControlSpace::JOINT;
         //last_t_ = ros::Time::now().toSec();
         last_q_ = q_;
-        //last_X_ = X_;
+        last_X_ = X_;
       }
       else if (t_elapsed > t_INIT_ + t_LINEAR_ + t_TRACK_SLOW_ && 
                current_state_ == State::TRACK_SLOW)
@@ -364,9 +391,21 @@ namespace tum_ics_ur_robot_lli
           // orbital_center_ is offset from the current Cartesian position
           // In Python: c = self.linear_start_pose (which is where LINEAR ends)
           // The circle is centered such that the initial point is on the circle
-          orbital_center_ = X_;  // Start circle from current position
-          orbital_center_(0) -= circle_radius_;  // Offset so we start at angle=0 on the circle
-          ROS_INFO_STREAM("Computed orbital_center_: " << orbital_center_.transpose());
+          // orbital_center_ = X_;  // Start circle from current position
+          // //orbital_center_ << 0.5, 0.0, 0.1; // Override with fixed center for testing
+          // orbital_center_(0) -= circle_radius_;  // Offset so we start at angle=0 on the circle
+          // ROS_INFO_STREAM("Computed orbital_center_: " << orbital_center_.transpose());
+          
+          ROS_WARN_STREAM("[TRANSITION LINEAR→TRACK_SLOW]");
+          ROS_WARN_STREAM("  Current X_: " << X_.transpose());
+          ROS_WARN_STREAM("  orbital_center_ BEFORE: " << orbital_center_.transpose());
+          
+          orbital_center_ = X_;
+          orbital_center_(0) -= circle_radius_;
+          
+          ROS_WARN_STREAM("  orbital_center_ AFTER: " << orbital_center_.transpose());
+          ROS_WARN_STREAM("  last_X_: " << last_X_.transpose());
+          ROS_WARN_STREAM("  Z offset captured: " << orbital_center_(2));
         }
         
         current_state_ = new_state;
@@ -379,7 +418,8 @@ namespace tum_ics_ur_robot_lli
     }
     void OperationalSpaceController6DOF::generateTrajectory(double t,
                                                             Vector6d &q_des, Vector6d &qdot_des, Vector6d &qddot_des,
-                                                            Vector3d &x_des, Vector3d &xdot_des, Vector3d &xddot_des)
+                                                            Vector3d &x_des, Vector3d &xdot_des, Vector3d &xddot_des,
+                                                            Eigen::Matrix3d &R_des, Vector3d &omega_des)
     {
       q_des.setZero();
       qdot_des.setZero();
@@ -388,10 +428,18 @@ namespace tum_ics_ur_robot_lli
       xdot_des.setZero();
       xddot_des.setZero();
 
+      // Fixed orientation: always output the latched desired orientation
+      R_des = R_des_w_;
+      // set orientation downwards x axis pointing down
+      // R_des << 0, 0, 1,
+      //          0, -1, 0,
+      //          1, 0, 0;
+      omega_des.setZero();  // Fixed orientation => zero desired angular velocity
+
       // Get track position in Cartesian space (compute FK for start_track_pose_)
       Vector3d track_pos_cartesian = getEndEffectorPosition(start_track_pose_);
       track_pos_cartesian << -0.5, 0.0, 0.1; // Override with fixed position for testing
-      
+
       double omega = 2.0 * M_PI / t_TRACK_SLOW_;
       double omega_z = omega * 15.0;
       double omega_fast = 2.0 * M_PI / t_TRACK_FAST_;
@@ -402,6 +450,7 @@ namespace tum_ics_ur_robot_lli
       omega_fast *= 4.0;
       omega_z_fast *= 4.0;
 
+      // amplitude seems not been used
       Vector3d amplitude;
       amplitude << track_pos_cartesian(0), track_pos_cartesian(0), 0.05;
 
@@ -414,30 +463,23 @@ namespace tum_ics_ur_robot_lli
       ROS_INFO_STREAM_THROTTLE(0.5, "[TRAJ] State=" << static_cast<int>(current_state_) 
                                << " t=" << t << " last_t_=" << last_t_ << " offset=" << offset
                                << " last_X_=" << last_X_.transpose()
-                               << " track_pos=" << track_pos_cartesian.transpose());
+                               << " track_pos=" << track_pos_cartesian.transpose()
+                              << "time offset" << track_pos_cartesian.transpose());
 
       switch (current_state_)
       {
       case State::INIT:
         // Linear interpolation to non-singular pose in joint space
-        q_des = (non_singular_pose_ / t_INIT_) * offset;
+        q_des = q0_ + ((non_singular_pose_ - q0_) / t_INIT_) * offset;
         break;
 
       case State::LINEAR:
       {
-
-        // This inverted the direction of the motion -> aka robot moved on a line upwards instead of downwards -> ends in singularity
-        //Vector3d x_des_template;
-        //x_des_template(0) = (((track_pos_cartesian - last_X_) / t_LINEAR_) * offset)(2);
-        //x_des_template(1) = (((track_pos_cartesian - last_X_) / t_LINEAR_) * offset)(1);
-        //x_des_template(2) = (((track_pos_cartesian - last_X_) / t_LINEAR_) * offset)(0);
-
         // Linear interpolation in Cartesian space to tracking start position
-        //x_des = last_X_ + x_des_template;
+        x_des = last_X_ + ((track_pos_cartesian - last_X_) / t_LINEAR_) * offset;\
 
-        x_des = last_X_ + ((track_pos_cartesian - last_X_) / t_LINEAR_) * offset;
-       
-
+        // NOTE: adding xdot_des here didnt change anything?
+        // xdot_des = (track_pos_cartesian - last_X_) / t_LINEAR_;
         break;
       }
 
@@ -456,11 +498,11 @@ namespace tum_ics_ur_robot_lli
         //x_des(2) = orbital_center_(2) + vertical_amplitude_ * std::sin(omega_z * theta);
         x_des(2) = orbital_center_(2);
 
-        xdot_des(0) = -circle_radius_ * omega * std::sin(theta);
-        xdot_des(1) = circle_radius_ * omega * std::cos(theta);
-        //xdot_des(2) = vertical_amplitude_ * omega_z * std::cos(omega_z * theta);
-        xdot_des(2) = 0; 
-
+        // totally removing x_dot_des makes no difference, robot still occilates in z direction
+        // xdot_des(0) = -circle_radius_ * omega * std::sin(theta);
+        // xdot_des(1) = circle_radius_ * omega * std::cos(theta);
+        // //xdot_des(2) = vertical_amplitude_ * omega_z * std::cos(omega_z * theta);
+        // xdot_des(2) = 0; 
         break;
       }
 
@@ -494,15 +536,16 @@ namespace tum_ics_ur_robot_lli
                                                                    const Vector6d &qddot_des,
                                                                    double dt)
     {
+
       Vector6d tau;
       tau.setZero();
-
+      Eigen::Matrix<double, 6, 6> Kp = (10 * Eigen::Matrix<double, 6, 6>::Identity());
       // Errors
       Vector6d delta_q = state.q - q_des;
-      Vector6d delta_qdot = state.qp - qdot_des;
+      Vector6d delta_qdot = qdot_des - Kp * delta_q;
 
       // Reference velocity with proportional term
-      Vector6d qrdot = qdot_des - Kreg_PD_ * delta_q / 20.0; // Normalize by Kreg scale
+      Vector6d qrdot = qdot_des - Kp * delta_q; // Normalize by Kreg scale
 
       // Sliding variable
       Vector6d S_q = state.qp - qrdot;
@@ -510,7 +553,6 @@ namespace tum_ics_ur_robot_lli
       // Simple PD control in joint space (can be extended with regressor-based adaptive control)
       // tau = -Kd * S_q approximates the adaptive control law
       tau = -Kreg_PD_ * S_q;
-
       return tau;
     }
     Vector6d OperationalSpaceController6DOF::cartesianSpaceController(const JointState &state,
@@ -519,6 +561,8 @@ namespace tum_ics_ur_robot_lli
                                                                        const Vector3d &x_des,
                                                                        const Vector3d &xdot_des,
                                                                        const Vector3d &xddot_des,
+                                                                       const Eigen::Matrix3d &R_des,
+                                                                       const Vector3d &omega_des,
                                                                        double dt)
     {
       Vector6d tau;
@@ -527,116 +571,11 @@ namespace tum_ics_ur_robot_lli
       Vector6d Yr_theta; // Placeholder for regressor-based adaptive control term
 
       // ======================================================================
-      // ADMITTANCE CONTROL INTEGRATION
+      // 6D OPERATIONAL SPACE CONTROL (Position + Orientation)
       // ======================================================================
-      // The admittance filter computes a position offset based on external
-      // forces measured by the FT sensor.
-      //
-      // Modified desired trajectory:
-      //
-      //     x_des_modified   = x_des_trajectory + x_admittance
-      //     xdot_des_modified = xdot_des_trajectory + xdot_admittance
-      //
-      // This allows the robot to:
-      //   1. Follow the planned trajectory (x_des_trajectory)
-      //   2. Comply with external forces (x_admittance offset)
-      //
-      // For end effector drawing:
-      //   - X,Y follow trajectory exactly (x_admittance.xy = 0)
-      //   - Z adjusts to maintain constant contact force
+      // Uses the full 6x6 Jacobian to control both position and orientation.
+      // Orientation error is computed via axis-angle (log map) representation.
       // ======================================================================
-      Vector3d x_des_modified = x_des;
-      Vector3d xdot_des_modified = xdot_des;
-
-      if (use_admittance_ && admittance_filter_)
-      {
-        // Get admittance offset: x_a from M*x_ddot + D*x_dot + K*x = F_ext - F_des
-        Vector3d x_offset = admittance_filter_->update(dt);
-        Vector3d xdot_offset = admittance_filter_->getVelocityOffset();
-
-        // Modify desired trajectory with admittance offset
-        x_des_modified = x_des + x_offset;
-        xdot_des_modified = xdot_des + xdot_offset;
-
-        // Publish admittance state for debugging
-        std_msgs::Float32MultiArray adm_msg;
-        Vector3d F_ext = admittance_filter_->getExternalForce();
-        adm_msg.data = {
-          static_cast<float>(x_offset(0)),
-          static_cast<float>(x_offset(1)),
-          static_cast<float>(x_offset(2)),
-          static_cast<float>(F_ext(0)),
-          static_cast<float>(F_ext(1)),
-          static_cast<float>(F_ext(2))
-        };
-        admittance_pub_.publish(adm_msg);
-      }
-
-      // Cartesian errors (use modified desired if admittance is enabled)
-      Vector3d delta_x = x_current - x_des_modified;
-      // ROS_WARN_STREAM("delta_x: " << delta_x.transpose());
-      Vector3d delta_xdot = xdot_current - xdot_des_modified;
-
-      // Update integral error
-      integral_error_acc_ += delta_x * dt;
-
-      // Get full Jacobian and extract translational part (rows 0-2)
-      Eigen::Matrix<double, 6, 6> J_full = computeJacobian(state.q);
-      Eigen::Matrix<double, 3, 6> J_ee = J_full.block<3, 6>(0, 0);  // Translational Jacobian
-
-      // Compute pseudoinverse of Jacobian
-      Eigen::MatrixXd J_pinv = pseudoInverse(J_ee);
-
-      Eigen::Matrix<double,6,6> Jdot_ee_w  = computeJacobianDotTranslational(state.q, state.qp);
-      Eigen::Matrix<double, 3, 6> Jdot_ee_w_translation = Jdot_ee_w.block<3, 6>(0, 0); // Get translational part of Jacobian derivative in world frame
-      //Eigen::Matrix<double, 3, 6> Jdot_e_w_linear = Jdot_ee_w.block<3, 6>(3, 0); // Extract translational part of Jacobian derivative
-      //PD controller seems to be correctly
-      if (controller_type_ == ControllerType::PD)
-      {
-        // Reference Cartesian velocity
-        Vector3d xrdot = xdot_des - Kp_PD_ * delta_x;
-        Vector3d xrddot = xddot_des - Kp_PD_ * delta_xdot;
-        // Map to joint space
-        Vector6d qrdot = J_pinv * xrdot;
-        Vector6d qrddot = J_pinv * (xrddot- Jdot_ee_w_translation * qrdot); // Jdot_ee is the time derivative of the Jacobian 
-
-        // Sliding variable in joint space
-        Vector6d S_q = state.qp - qrdot;
-
-        //TODO: implement missing parts aka ro, computeRegressor and
-        //Vector6d Yr = computeRegressor(state.q, state.qp, qrdot, xddot_des); // Compute regressor based on current state and desired acceleration
-        //Vector6d theta -= (ro * (Yr.transpose() * S_q)) * dt; // Update adaptive parameters using gradient descent
-        Yr_theta = computeYr_theta(state.q, state.qp, qrdot, qrddot); 
-        // Simple PD control (can be extended with adaptive control)
-        tau = -Kreg_PD_ * S_q + Yr_theta;
-
-
-        
-       
-      }
-      else if (controller_type_ == ControllerType::PID)
-      {
-        
-        //TODO: implement correct version of PID Controller 
-        // PID in Cartesian space
-        Vector3d xrdot = xdot_des - Kp_PID_ * delta_x - Ki_PID_ * integral_error_acc_;
-        Vector3d xrddot = xddot_des - Kp_PID_ * delta_xdot - Ki_PID_ * delta_x;
-        Vector6d qrdot = J_pinv * xrdot;
-        // TODO: implement Jdot_ee helper function that calculates the time derivative of the Jacobian based on current q and qp
-        Vector6d qrddot = J_pinv * (xrddot- Jdot_ee_w_translation * qrdot); // Jdot_ee is the time derivative of the Jacobian 
-        Vector6d S_q = state.qp - qrdot;
-        //TODO: add helper function that calculate M, C, G and maybe also regressor Y from model.zip files
-        //Yr_theta = M * qrddot + C * qrdot + G; // Regressor-based adaptive control law (simplified)
-        Yr_theta = computeYr_theta(state.q, state.qp, qrdot, qrddot); 
-        tau = -Kd_PID_(0, 0) * S_q + Yr_theta;  // Use scalar Kd for simplicity       
-      }
-
-      // Publish Cartesian tracking data
-      std_msgs::Float32MultiArray delta_msg;
-      delta_msg.data = {static_cast<float>(delta_x(0)), 
-                        static_cast<float>(delta_x(1)), 
-                        static_cast<float>(delta_x(2))};
-      steady_state_error_pub_.publish(delta_msg);
 
       std_msgs::Float32MultiArray x_des_msg;
       x_des_msg.data = {static_cast<float>(x_des(0)), 
@@ -644,10 +583,113 @@ namespace tum_ics_ur_robot_lli
                         static_cast<float>(x_des(2))};
       joint_states_des_pub_.publish(x_des_msg);
 
+      // --- Position error ---
+      Vector3d delta_x = x_current - x_des;
+
+      // --- Orientation error (axis-angle log map) ---
+      Eigen::Matrix3d R_cur = getEndEffectorRotation(state.q);
+      Eigen::Matrix3d R_cd = R_cur * R_des.transpose();  // rotation from desired to current
+      Vector3d r_err = rotationLog(R_cd);  // axis-angle error vector
+
+      // --- Current angular velocity ---
+      Vector3d omega_cur = getEndEffectorAngularVelocity(state.q, state.qp);
+
+      // Update integral error (position only)
+      integral_error_acc_ += delta_x * dt;
+
+      // Get full 6x6 Jacobian (translational + rotational)
+      Eigen::Matrix<double, 6, 6> J_full = computeJacobian(state.q);
+
+      // Compute pseudoinverse of full 6x6 Jacobian
+      Eigen::MatrixXd J_pinv = pseudoInverse(J_full);
+
+      // Get full Jacobian derivative (for feedforward, used by regressor)
+      Eigen::Matrix<double, 6, 6> Jdot_full = computeJacobianDotTranslational(state.q, state.qp);
+
+      if (controller_type_ == ControllerType::PD)
+      {
+        // --- Build 6D reference twist ---
+        Eigen::Matrix<double, 6, 1> v_ref;
+        v_ref.setZero();
+
+        // Position part: xrdot = xdot_des - Kp_pos * (x_current - x_des)
+        Vector3d xrdot = xdot_des - Kp_PD_ * delta_x;
+        v_ref.block<3, 1>(0, 0) = xrdot;
+
+        // Orientation part: omega_ref = omega_des - Kp_rot * r_err
+        Vector3d omega_ref = omega_des - Kp_rot_ * r_err;
+        v_ref.block<3, 1>(3, 0) = omega_ref;
+
+        // Map 6D reference twist to joint-space reference velocity
+        Vector6d qrdot = J_pinv * v_ref;
+
+        // For regressor feedforward (optional, currently commented out in torque law)
+        // Build 6D reference acceleration
+        Vector3d delta_xdot = xdot_current - xdot_des;
+        Vector3d xrddot = xddot_des - Kp_PD_ * delta_xdot;
+        Vector3d omega_dot_ref = -Kp_rot_ * (omega_cur - omega_des);  // d/dt of omega_ref
+        Eigen::Matrix<double, 6, 1> a_ref;
+        a_ref.block<3, 1>(0, 0) = xrddot;
+        a_ref.block<3, 1>(3, 0) = omega_dot_ref;
+        Vector6d qrddot = J_pinv * (a_ref - Jdot_full * qrdot);
+
+        // Sliding variable in joint space
+        Vector6d S_q = state.qp - qrdot;
+
+        Yr_theta = computeYr_theta(state.q, state.qp, qrdot, qrddot);
+        // Torque: PD on sliding variable (optionally + regressor-based adaptive term)
+        tau = -Kreg_PD_ * S_q + Yr_theta;
+
+        // DEBUG: Log orientation error
+        ROS_INFO_STREAM_THROTTLE(1.0, "[6D CTRL] pos_err=" << delta_x.transpose()
+                                 << " rot_err=" << r_err.transpose()
+                                 << " |rot_err|=" << r_err.norm());
+      }
+      else if (controller_type_ == ControllerType::PID)
+      {
+        // TODO: extend PID to 6D if needed
+        // For now, fall back to position-only PID with orientation regulation
+        Eigen::Matrix<double, 6, 1> v_ref;
+        v_ref.setZero();
+        Vector3d xrdot = xdot_des - Kp_PID_ * delta_x - Ki_PID_ * integral_error_acc_;
+        v_ref.block<3, 1>(0, 0) = xrdot;
+        Vector3d omega_ref = omega_des - Kp_rot_ * r_err;
+        v_ref.block<3, 1>(3, 0) = omega_ref;
+
+        Vector6d qrdot = J_pinv * v_ref;
+
+        Vector3d delta_xdot = xdot_current - xdot_des;
+        Vector3d xrddot = xddot_des - Kp_PID_ * delta_xdot - Ki_PID_ * delta_x;
+        Vector3d omega_dot_ref = -Kp_rot_ * (omega_cur - omega_des);
+        Eigen::Matrix<double, 6, 1> a_ref;
+        a_ref.block<3, 1>(0, 0) = xrddot;
+        a_ref.block<3, 1>(3, 0) = omega_dot_ref;
+        Vector6d qrddot = J_pinv * (a_ref - Jdot_full * qrdot);
+
+        Vector6d S_q = state.qp - qrdot;
+        Yr_theta = computeYr_theta(state.q, state.qp, qrdot, qrddot);
+        tau = -Kd_PID_(0, 0) * S_q + Yr_theta;
+      }
+
+      // Publish Cartesian tracking data
+      std_msgs::Float32MultiArray delta_msg;
+      delta_msg.data = {static_cast<float>(delta_x(0)), 
+                        static_cast<float>(delta_x(1)), 
+                        static_cast<float>(delta_x(2)),
+                        static_cast<float>(r_err(0)),
+                        static_cast<float>(r_err(1)),
+                        static_cast<float>(r_err(2))};
+      steady_state_error_pub_.publish(delta_msg);
+
+      x_des_msg.data = {static_cast<float>(x_des(0)),
+                        static_cast<float>(x_des(1)),
+                        static_cast<float>(x_des(2))};
+      joint_states_des_pub_.publish(x_des_msg);
+
       std_msgs::Float32MultiArray x_msg;
-      x_msg.data = {static_cast<float>(x_current(0)), 
-                    static_cast<float>(x_current(1)), 
-                    static_cast<float>(x_current(2))};
+      x_msg.data = {static_cast<float>(xdot_current(0)), 
+                    static_cast<float>(xdot_current(1)), 
+                    static_cast<float>(xdot_current(2))};
       cartesian_pub_.publish(x_msg);
 
       return tau;
@@ -750,29 +792,67 @@ namespace tum_ics_ur_robot_lli
       Eigen::Matrix4d T_ef_w = T_0_w * T_ef_0; 
       return T_ef_w.block<3,1>(0,3);
     }
+
+    // get end effector rotation
+    Eigen::Matrix3d OperationalSpaceController6DOF::getEndEffectorRotation(const Vector6d &q)
+    {
+      Eigen::Matrix4d T_0_w;
+      T_0_w << -1, 0, 0, 0,
+              0, -1, 0, 0,
+              0, 0, 1, 0,
+              0, 0, 0, 1;
+      Eigen::Matrix4d T_ef_0 = model_.T_ef_0(q).matrix(); 
+      Eigen::Matrix4d T_ef_w = T_0_w * T_ef_0; 
+      return T_ef_w.block<3,3>(0,0);
+    }
+
+    Vector3d OperationalSpaceController6DOF::rotationLog(const Eigen::Matrix3d& R) {
+      Eigen::AngleAxisd aa(R);
+      double angle = aa.angle();
+      Eigen::Vector3d axis = aa.axis();
+
+      // Ensure smallest-angle representation
+      if (angle > M_PI) angle -= 2.0*M_PI;
+
+      if (!std::isfinite(angle) || angle < 1e-9) return Vector3d::Zero();
+      return angle * axis;   // axis-angle vector
+    }
+
+    void OperationalSpaceController6DOF::publishTF_raw(const std::string& parent,
+                   const std::string& child,
+                   double x, double y, double z)
+    {
+        geometry_msgs::TransformStamped t;
+
+        t.header.stamp = ros::Time::now();
+        t.header.frame_id = parent;
+        t.child_frame_id = child;
+
+        t.transform.translation.x = x;
+        t.transform.translation.y = y;
+        t.transform.translation.z = z;
+
+        t.transform.rotation.w = 1.0; // identity rotation
+
+        tf2_msgs::TFMessage msg;
+        msg.transforms.push_back(t);
+        tf_pub_.publish(msg);
+    }
+
+    // -> maybe extend to also return angular velocity if needed for later
     Vector3d OperationalSpaceController6DOF::getEndEffectorVelocity(const Vector6d &q, const Vector6d &qp)
     {
-
-      /*
-      def get_ee_w_dot(self):
-        J_ee_w = self.model.J_ee_w_fn(*self.q)
-        
-        # Calculate the end-effector Twist in the world frame V_ee_w
-        V_ee_w = J_ee_w @ self.qdot
-        return V_ee_w[3:]
-      */
       Eigen::Matrix<double, 6, 6> J = computeJacobian(q);
       Eigen::Matrix<double, 6, 1> V_ee_w = J * qp; // End-effector twist in world frame
-      return V_ee_w.block<3, 1>(0, 0); // 0,0 for linear velocity -> had here 3,0 before!!!
-
-      /*
-      // xdot = J * qdot (linear velocity part only)
-      Eigen::Matrix<double, 6, 6> J = computeJacobian(q);
-      Eigen::Matrix<double, 3, 6> J_linear = J.block<3, 6>(0, 0);
-      return J_linear * qp;      
-      */
-
+      return V_ee_w.block<3, 1>(0, 0); // 0,0 for linear velocity
     }
+    Vector3d OperationalSpaceController6DOF::getEndEffectorAngularVelocity(const Vector6d &q, const Vector6d &qp)
+    {
+      Eigen::Matrix<double, 6, 6> J = computeJacobian(q);
+      Eigen::Matrix<double, 6, 1> V_ee_w = J * qp; // End-effector twist in world frame
+      return V_ee_w.block<3, 1>(3, 0); // 3,0 for angular velocity
+    }
+    
 
     Vector6d OperationalSpaceController6DOF::computeYr_theta(const Vector6d& q, const Vector6d& qdot, const Vector6d& qrdot, const Vector6d& qrddot)
     {
@@ -785,6 +865,29 @@ namespace tum_ics_ur_robot_lli
       Vector6d Yr_theta = Y * th; // Compute the regressor-based control term
       return Yr_theta;
     }
+
+    // function to extract linear part of jacobian
+    Eigen::Matrix<double, 3, 6> OperationalSpaceController6DOF::extractLinearJacobian(const Eigen::Matrix<double, 6, 6>& J_full)
+    {      return J_full.block<3, 6>(0, 0); // Extract the top 3 rows for linear velocity
+    } 
+
+    // function to extract angular part of jacobian
+    Eigen::Matrix<double, 3, 6> OperationalSpaceController6DOF::extractAngularJacobian(const Eigen::Matrix<double, 6, 6>& J_full)
+    {
+      return J_full.block<3, 6>(3, 0); // Extract the bottom 3 rows for angular velocity
+    } 
+
+    //function to extract linear part of jacobian derivative
+    Eigen::Matrix<double, 3, 6> OperationalSpaceController6DOF::extractLinearJacobianDot(const Eigen::Matrix<double, 6, 6>& Jdot_full)
+    {
+      return Jdot_full.block<3, 6>(0, 0); // Extract the top 3 rows for linear velocity
+    }
+
+    //function to extract angular part of jacobian derivative
+    Eigen::Matrix<double, 3, 6> OperationalSpaceController6DOF::extractAngularJacobianDot(const Eigen::Matrix<double, 6, 6>& Jdot_full)
+    {
+      return Jdot_full.block<3, 6>(3, 0); // Extract the bottom 3 rows for angular velocity
+    } 
 
   } // namespace RobotControllers
 } // namespace tum_ics_ur_robot_lli

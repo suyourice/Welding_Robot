@@ -62,6 +62,7 @@ namespace tum_ics_ur_robot_lli
       start_track_pose_  << 0, -M_PI/2, -M_PI/2, -M_PI/2, M_PI/2, 0; 
       non_singular_pose_ << 0.0, -M_PI / 2.0, -M_PI / 2.0, 0.0, 0.0, 0.0;  // Match Python
       // test good starting pose for following linear motion: 0, -90, -90, -90, 90, 0;
+      // this is the exact position we later want, but it seems like it breaks the controller?
       //non_singular_pose_ << 0, -M_PI/2, -M_PI/2, -M_PI/2, M_PI/2, 0;
       
       // Initialize circular trajectory parameters

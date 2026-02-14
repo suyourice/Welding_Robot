@@ -1,61 +1,26 @@
 <launch>
+  <node pkg="tf2_ros" type="static_transform_publisher" name="world_to_camera"
+        args="0 0 0 0 0 0 world camera_optical_frame" />
 
-  <!-- ========================= -->
-  <!-- Webcam driver (usb_cam)  -->
-  <!-- ========================= -->
-  <node pkg="usb_cam"
-        type="usb_cam_node"
-        name="usb_cam"
-        output="screen">
-
-    <param name="video_device" value="/dev/video0"/>
-    <param name="image_width"  value="640"/>
+  <node pkg="usb_cam" type="usb_cam_node" name="droidcam" output="screen">
+    <param name="video_device" value="/dev/video0"/> <!-- configure according to DroidCam -->
+    <param name="image_width" value="640"/>
     <param name="image_height" value="480"/>
-    <param name="pixel_format" value="yuyv"/>
+    <param name="pixel_format" value="yu12"/>
     <param name="camera_frame_id" value="camera_optical_frame"/>
-    <param name="io_method" value="mmap"/>
-
   </node>
 
-  <!-- ========================= -->
-  <!-- Weld line vision node    -->
-  <!-- ========================= -->
-  <node pkg="weld_line_vision"
-        type="weld_line_vision_node"
-        name="weld_line_vision"
-        output="screen">
-
-    <!-- Topics -->
-    <param name="image_topic" value="/usb_cam/image_raw"/>
-    <param name="info_topic"  value="/usb_cam/camera_info"/>
-
-    <!-- Frame donde se publica el Path -->
+  <node pkg="weld_line_vision" type="weld_line_vision_node" name="weld_line_vision" output="screen">
+    <param name="image_topic" value="/droidcam/image_raw"/>
+    <param name="info_topic" value="/droidcam/camera_info"/>
     <param name="frame_id" value="camera_optical_frame"/>
 
-    <!-- Profundidad asumida (solo para webcam) -->
-    <param name="assumed_depth_m" value="0.6"/>
+    <param name="h_low" value="85"/>
+    <param name="h_high" value="115"/>
+    <param name="s_low" value="40"/>
+    <param name="v_low" value="80"/>
 
-    <!-- Muestreo de la línea -->
+    <param name="min_color_pixels" value="5"/>
     <param name="step_u" value="6"/>
-    <param name="min_red_pixels" value="25"/>
-
-    <!-- HSV rojo (OpenCV) -->
-    <param name="h1_low"  value="0"/>
-    <param name="h1_high" value="10"/>
-    <param name="h2_low"  value="170"/>
-    <param name="h2_high" value="179"/>
-    <param name="s_low"   value="80"/>
-    <param name="v_low"   value="80"/>
-
-    <!-- ROI (0 = usar toda la imagen) -->
-    <param name="roi_x" value="0"/>
-    <param name="roi_y" value="0"/>
-    <param name="roi_w" value="0"/>
-    <param name="roi_h" value="0"/>
-
-    <!-- Morfología -->
-    <param name="morph_ksize" value="5"/>
-
   </node>
-
 </launch>

@@ -1,178 +1,347 @@
 #include <ros/ros.h>
+#include <image_transport/image_transport.h>
+#include <cv_bridge/cv_bridge.h>
 
+#include <sensor_msgs/Image.h>
 #include <nav_msgs/Path.h>
 #include <geometry_msgs/PoseStamped.h>
 #include <visualization_msgs/Marker.h>
 
 #include <opencv2/opencv.hpp>
+#include <opencv2/ximgproc.hpp>   
+#include <opencv2/aruco.hpp>      
 
-class RedLineToPathVideo
+class TrajectoryGenerator
 {
 public:
-  explicit RedLineToPathVideo(ros::NodeHandle& nh)
-  : nh_(nh)
+  explicit TrajectoryGenerator(ros::NodeHandle& nh)
+  : nh_(nh), it_(nh_)
   {
-    // --- modo video ---
-    nh_.param<bool>("use_video_file", use_video_file_, true);
-    nh_.param<std::string>("video_path", video_path_, std::string(""));
-    nh_.param<double>("video_fps", video_fps_, 30.0);
-    nh_.param<bool>("loop", loop_, true);
+    // Frames
+    nh_.param<std::string>("image_topic", image_topic_, "/droidcam/image_raw");
+    // nh_.param<std::string>("frame_id", frame_id_, "paper");
+    nh_.param<std::string>("frame_id", frame_id_, "workspace_frame");
 
-    nh_.param<std::string>("frame_id", frame_id_, "camera_optical_frame");
-    nh_.param<double>("assumed_depth_m", assumed_depth_m_, 0.6);
+    // Size of the paper representing the workspace (We used paper for test.)
+    nh_.param<double>("paper_width_m",  paper_w_m_, 0.210); // A4 width in m
+    nh_.param<double>("paper_height_m", paper_h_m_, 0.297); // A4 height in m
 
-    nh_.param<int>("step_u", step_u_, 6);
-    nh_.param<int>("min_red_pixels", min_red_pixels_, 25);
+    // Settings for the ArUco codes.
+    nh_.param<int>("aruco_dict_id", aruco_dict_id_, (int)cv::aruco::DICT_4X4_50);
+    nh_.param<double>("aruco_marker_size", aruco_marker_size_, 0.06);
+    nh_.param<double>("ws_w1_margin_offset", paper_w1_margin_offset_, 0.015);
+    nh_.param<double>("ws_h1_margin_offset", paper_h1_margin_offset_, 0.018);
+    nh_.param<double>("ws_w2_margin_offset", paper_w2_margin_offset_, 0.015);
+    nh_.param<double>("ws_h2_margin_offset", paper_h2_margin_offset_, 0.018);
+    nh_.param<double>("ws_w3_margin_offset", paper_w3_margin_offset_, 0.015);
+    nh_.param<double>("ws_h3_margin_offset", paper_h3_margin_offset_, 0.018);
+    nh_.param<double>("ws_w4_margin_offset", paper_w4_margin_offset_, 0.015);
+    nh_.param<double>("ws_h4_margin_offset", paper_h4_margin_offset_, 0.018);
+    nh_.param<int>("id_tl", id_tl_, 0);   // ID Top Left
+    nh_.param<int>("id_tr", id_tr_, 1);   // ID Top Right
+    nh_.param<int>("id_bl", id_bl_, 2);   // ID Bottom Left
+    nh_.param<int>("id_br", id_br_, 3);   // ID Bottom Right
 
-    // HSV thresholds para rojo (OpenCV: H 0..179, S/V 0..255)
-    nh_.param<int>("h1_low",  h1_low_,  0);
-    nh_.param<int>("h1_high", h1_high_, 10);
-    nh_.param<int>("h2_low",  h2_low_,  170);
-    nh_.param<int>("h2_high", h2_high_, 179);
-    nh_.param<int>("s_low",   s_low_,   80);
-    nh_.param<int>("v_low",   v_low_,   80);
+    // HSV values for the chosen color (cyan blue).
+    nh_.param<int>("h_low",  h_low_,  75);
+    nh_.param<int>("h_high", h_high_, 130);
+    nh_.param<int>("s_low",  s_low_,  20);
+    nh_.param<int>("v_low",  v_low_,  40);
 
+    // ROI is optional for the moment
     nh_.param<int>("roi_x", roi_x_, 0);
     nh_.param<int>("roi_y", roi_y_, 0);
     nh_.param<int>("roi_w", roi_w_, 0);
     nh_.param<int>("roi_h", roi_h_, 0);
 
-    nh_.param<int>("morph_ksize", morph_ksize_, 5);
+    // Morphology
+    nh_.param<int>("morph_ksize", morph_ksize_, 3);
 
-    // Intrínsecos default para modo video 
+    // Sampling along skeleton
+    nh_.param<int>("sample_step_px", sample_step_px_, 6);
 
-    nh_.param<double>("fx", fx_, 600.0);
-    nh_.param<double>("fy", fy_, 600.0);
+    // Subscribers 
+    img_sub_  = it_.subscribe(image_topic_, 1, &TrajectoryGenerator::imgCallback, this);
 
     // Publishers
     path_pub_   = nh_.advertise<nav_msgs::Path>("weld_path", 1);
     marker_pub_ = nh_.advertise<visualization_msgs::Marker>("weld_points_marker", 1);
 
-    if (!use_video_file_) {
-      ROS_ERROR("Este nodo está configurado para modo video. Pon use_video_file:=true.");
-      ros::shutdown();
-      return;
-    }
+    dbg_pub_  = it_.advertise("debug_image", 1);    // Bounding box for the detected object (for debugging)
+    mask_pub_ = it_.advertise("debug_mask", 1);     // Mask or the detected object (for debugging)
+    skel_pub_ = it_.advertise("debug_skeleton", 1); // Piwel-wise path
 
-    if (video_path_.empty()) {
-      ROS_ERROR("Parametro ~video_path vacío. Ej: _video_path:=$(env HOME)/videos/red_line.mp4");
-      ros::shutdown();
-      return;
-    }
+    dict_ = cv::aruco::getPredefinedDictionary((cv::aruco::PREDEFINED_DICTIONARY_NAME)aruco_dict_id_);
+    params_ = cv::aruco::DetectorParameters::create();
 
-    if (!cap_.open(video_path_)) {
-      ROS_ERROR("No pude abrir el video: %s", video_path_.c_str());
-      ros::shutdown();
-      return;
-    }
-
-    double fps_file = cap_.get(cv::CAP_PROP_FPS);
-    double fps_use = (fps_file > 1.0 && fps_file < 240.0) ? fps_file : video_fps_;
-    double period = 1.0 / std::max(1.0, fps_use);
-    timer_ = nh_.createTimer(ros::Duration(period), &RedLineToPathVideo::onTimer, this);
-    ROS_INFO("Using FPS: %.2f", fps_use);
-
-
-    ROS_INFO("RedLineToPathVideo ready. Reading: %s", video_path_.c_str());
+    ROS_INFO("Trajectory Generator initialized. Subscribing to: %s", image_topic_.c_str());
+    //ROS_INFO("Paper size: %.3f x %.3f m, frame_id=%s", paper_w_m_, paper_h_m_, frame_id_.c_str());
+    ROS_INFO("ArUco ids: TL=%d TR=%d BL=%d BR=%d (dict=%d)", id_tl_, id_tr_, id_bl_, id_br_, aruco_dict_id_);
   }
 
 private:
-  void onTimer(const ros::TimerEvent&)
+  static inline bool inBounds(int x, int y, int w, int h)
   {
-    if (!cap_.isOpened()) return;
+    return (x >= 0 && y >= 0 && x < w && y < h);
+  }
 
-    cv::Mat bgr;
-    if (!cap_.read(bgr) || bgr.empty()) {
-      if (loop_) {
-        ROS_WARN_THROTTLE(2.0, "End of video. Looping...");
-        cap_.set(cv::CAP_PROP_POS_FRAMES, 0);
-        return;
-      } else {
-        ROS_WARN("End of video. Stopping.");
-        ros::shutdown();
-        return;
+  // This function returns the number of active neighbours for a pixel (x,y).
+  int neighborCount8(const cv::Mat& skel, int x, int y) const
+  {
+    // remember that the coordinate system in OpenCV is defined like:
+    // (0,0) --- x
+    //   |
+    //   y
+    static const int dx[8] = {-1, 0, 1,-1, 1,-1, 0, 1};
+    static const int dy[8] = {-1,-1,-1, 0, 0, 1, 1, 1};
+    int c = 0;
+    for (int k = 0; k < 8; ++k) {
+      int nx = x + dx[k], ny = y + dy[k];
+      if (inBounds(nx, ny, skel.cols, skel.rows) && skel.at<uint8_t>(ny, nx) > 0) c++;
+    //std::cout<<"Iteration: "<<k<<", nx value: "<<nx<<"ny value:"<<ny<<"skel columns"<<skel.cols<<"skel rows: "<<skel.rows<<std::endl;
+    }
+    return c;
+  }
+
+  std::vector<cv::Point> traceSkeleton(const cv::Mat& skel) const
+  {
+    std::vector<cv::Point> points;
+    std::vector<cv::Point> endpoints;
+
+    std::vector<cv::Point> on_pixels;
+    on_pixels.reserve(5000);
+
+    // Get the pixels that are part of the trayectory.
+    for (int y = 0; y < skel.rows; ++y) {
+      const uint8_t* row = skel.ptr<uint8_t>(y);
+      for (int x = 0; x < skel.cols; ++x) {
+        if (row[x] > 0) on_pixels.emplace_back(x, y);
       }
     }
 
-    // Completa intrínsecos dependientes del tamaño (cx, cy) una sola vez
-    if (!have_size_intrinsics_) {
-      cx_ = bgr.cols / 2.0;
-      cy_ = bgr.rows / 2.0;
-      have_size_intrinsics_ = true;
-      ROS_INFO("Image size: %dx%d -> cx=%.1f cy=%.1f (fx=%.1f fy=%.1f)",
-               bgr.cols, bgr.rows, cx_, cy_, fx_, fy_);
+    if (on_pixels.size() < 2)
+    {
+      ROS_WARN_THROTTLE(1.0, "Only one pixel was detected. Cannot for a path.");
+      return points;
     }
 
-    processFrame(bgr);
+    for (const auto& p : on_pixels) {
+      int n = neighborCount8(skel, p.x, p.y);
+      if (n == 1) endpoints.push_back(p);
+    }
+
+    cv::Point start = endpoints.empty() ? on_pixels.front() : endpoints.front();
+    cv::Mat visited = cv::Mat::zeros(skel.size(), CV_8U);
+
+    static const int dx[8] = {-1,  0,  1, -1, 1, -1, 0, 1};
+    static const int dy[8] = {-1, -1, -1,  0, 0,  1, 1, 1};
+
+    cv::Point cur = start;
+    cv::Point prev(-999, -999);
+
+    while (true) {
+      points.push_back(cur);
+      visited.at<uint8_t>(cur.y, cur.x) = 255;
+
+      std::vector<cv::Point> neigh;
+      neigh.reserve(8);
+      for (int k = 0; k < 8; ++k) {
+        cv::Point np(cur.x + dx[k], cur.y + dy[k]);
+        if (!inBounds(np.x, np.y, skel.cols, skel.rows)) continue;
+        if (skel.at<uint8_t>(np.y, np.x) == 0) continue;
+        if (np == prev) continue;
+        neigh.push_back(np);
+      }
+      if (neigh.empty()) break;
+
+      cv::Point next = neigh.front();
+      bool found_unvisited = false;
+      for (const auto& np : neigh) {
+        if (visited.at<uint8_t>(np.y, np.x) == 0) {
+          next = np;
+          found_unvisited = true;
+          break;
+        }
+      }
+      if (!found_unvisited) break;
+
+      prev = cur;
+      cur = next;
+
+      if ((int)points.size() > 200000) break;
+    }
+
+    return points;
   }
 
-  void processFrame(const cv::Mat& bgr_full)
+  static cv::Point2f markerCenter(const std::vector<cv::Point2f>& corners4)
   {
-    // ROI
+    cv::Point2f c(0.f, 0.f);
+    for (const auto& p : corners4) c += p;
+    c *= 0.25f;
+    return c;
+  }
+
+  std::vector<cv::Point2f> computeAuroCenters()
+  {
+    std::vector<cv::Point2f> paper_pts;
+    paper_pts.reserve(4);
+    const float marker_center = static_cast<float>(aruco_marker_size_ * 0.5);
+
+    cv::Point2f top_left_center(marker_center + paper_w1_margin_offset_, 
+                                    marker_center + paper_h1_margin_offset_); 
+    cv::Point2f top_right_center(paper_w_m_ - marker_center - paper_w2_margin_offset_, 
+                                    marker_center + paper_h2_margin_offset_); 
+    cv::Point2f bottom_left_center(marker_center + paper_w3_margin_offset_, 
+                                    paper_h_m_ - marker_center - paper_h3_margin_offset_); 
+    cv::Point2f bottom_right_center(paper_w_m_ - marker_center - paper_w4_margin_offset_, 
+                                    paper_h_m_ - marker_center - paper_h4_margin_offset_);   
+    paper_pts.emplace_back(top_left_center);  
+    paper_pts.emplace_back(top_right_center);
+    paper_pts.emplace_back(bottom_left_center);
+    paper_pts.emplace_back(bottom_right_center);          
+    return paper_pts;                                                     
+  }
+
+  bool computeHomographyFromArucoCenters(
+      const cv::Mat& bgr_full,
+      cv::Mat& H_img_to_paper,
+      cv::Mat& dbg_draw)
+  {
+    std::vector<int> ids;
+    std::vector<std::vector<cv::Point2f>> corners;
+
+    // Get Aruco markers, their ID and their corners (in pixels).
+    cv::aruco::detectMarkers(bgr_full, dict_, corners, ids, params_);
+
+    dbg_draw = bgr_full.clone();
+    if (!ids.empty()) {
+      cv::aruco::drawDetectedMarkers(dbg_draw, corners, ids);
+    }
+
+    auto findCenterById = [&](int target_id, cv::Point2f& out_center) -> bool {
+      for (size_t i = 0; i < ids.size(); ++i) {
+        if (ids[i] == target_id) {
+          out_center = markerCenter(corners[i]);
+          return true;
+        }
+      }
+      return false;
+    };
+
+    cv::Point2f c_tl, c_tr, c_bl, c_br;
+    bool ok =
+      findCenterById(id_tl_, c_tl) &&
+      findCenterById(id_tr_, c_tr) &&
+      findCenterById(id_bl_, c_bl) &&
+      findCenterById(id_br_, c_br);
+
+    if (!ok) {
+      ROS_WARN_THROTTLE(1.0, "Missing ArUco corners. Need ids TL=%d TR=%d BL=%d BR=%d",
+                        id_tl_, id_tr_, id_bl_, id_br_);
+      return false;
+    }
+
+    // Image points (pixels)
+    std::vector<cv::Point2f> img_pts = {c_tl, c_tr, c_bl, c_br};
+
+    std::vector<cv::Point2f> paper_pts = computeAuroCenters();
+
+    H_img_to_paper = cv::findHomography(img_pts, paper_pts, cv::RANSAC);
+    if (H_img_to_paper.empty()) {
+      ROS_WARN_THROTTLE(1.0, "Homography could not be calculated.");
+      return false;
+    }
+
+    // draw centers for visual debug
+    auto drawC = [&](const cv::Point2f& p, const std::string& txt) {
+      cv::circle(dbg_draw, p, 5, cv::Scalar(0, 255, 255), -1);
+      cv::putText(dbg_draw, txt, p + cv::Point2f(6, -6),
+                  cv::FONT_HERSHEY_SIMPLEX, 0.6, cv::Scalar(0, 255, 255), 2);
+    };
+    drawC(c_tl, "TL");
+    drawC(c_tr, "TR");
+    drawC(c_bl, "BL");
+    drawC(c_br, "BR");
+
+    return true;
+  }
+
+  void imgCallback(const sensor_msgs::ImageConstPtr& msg)
+  {
+    cv::Mat bgr_full;
+    try {
+      bgr_full = cv_bridge::toCvShare(msg, "bgr8")->image;
+    } catch (const std::exception& e) {
+      ROS_WARN("cv_bridge: %s", e.what());
+      return;
+    }
+
+    // Compute homography (pixel -> paper meters)
+    cv::Mat H;
+    cv::Mat dbg_aruco;
+    if (!computeHomographyFromArucoCenters(bgr_full, H, dbg_aruco)) {
+      // Only publish marker detecion
+      dbg_pub_.publish(cv_bridge::CvImage(msg->header, "bgr8", dbg_aruco).toImageMsg());
+      return;
+    }
+
+    // ROI for color processing (optional)
     cv::Rect roi(0, 0, bgr_full.cols, bgr_full.rows);
     if (roi_w_ > 0 && roi_h_ > 0) {
       roi = cv::Rect(roi_x_, roi_y_, roi_w_, roi_h_) & cv::Rect(0, 0, bgr_full.cols, bgr_full.rows);
     }
     cv::Mat bgr = bgr_full(roi);
 
-    // 1) BGR -> HSV
+    // BGR -> HSV
     cv::Mat hsv;
     cv::cvtColor(bgr, hsv, cv::COLOR_BGR2HSV);
 
-    // 2) Umbral rojo (dos rangos)
-    cv::Mat mask1, mask2, mask;
+    // Threshold cyan blue.
+    cv::Mat mask;
     cv::inRange(hsv,
-                cv::Scalar(h1_low_, s_low_, v_low_),
-                cv::Scalar(h1_high_, 255, 255),
-                mask1);
-    cv::inRange(hsv,
-                cv::Scalar(h2_low_, s_low_, v_low_),
-                cv::Scalar(h2_high_, 255, 255),
-                mask2);
-    mask = mask1 | mask2;
+                cv::Scalar(h_low_, s_low_, v_low_),
+                cv::Scalar(h_high_, 255, 255),
+                mask);
 
-    // 3) Morfología
-    int k = std::max(1, morph_ksize_);
-    if (k % 2 == 0) k += 1;
-    cv::Mat kernel = cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(k, k));
+    // Morphology
+    int k = std::max(1, morph_ksize_);  // Make sure that the kernel size is positive
+    if (k % 2 == 0) k += 1;   // Make sure that the kernel is odd
+    cv::Mat kernel = cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(k, k));    // Kernel with an ellipsoid shape fits better
     cv::morphologyEx(mask, mask, cv::MORPH_OPEN, kernel);
     cv::morphologyEx(mask, mask, cv::MORPH_CLOSE, kernel);
 
-    // 4) Extraer centro por columna (u)
-    std::vector<cv::Point> pixels;
-    pixels.reserve(mask.cols / std::max(1, step_u_));
+    mask_pub_.publish(cv_bridge::CvImage(msg->header, "mono8", mask).toImageMsg());
 
-    for (int u = 0; u < mask.cols; u += step_u_) {
-      int count = 0;
-      long sum_v = 0;
+    // Skeleton
+    cv::Mat skel;
+    cv::ximgproc::thinning(mask, skel, cv::ximgproc::THINNING_ZHANGSUEN);
+    skel_pub_.publish(cv_bridge::CvImage(msg->header, "mono8", skel).toImageMsg());   // OpenCV image -> ROS image
 
-      for (int v = 0; v < mask.rows; ++v) {
-        if (mask.at<uint8_t>(v, u) > 0) {
-          count++;
-          sum_v += v;
-        }
-      }
-
-      if (count >= min_red_pixels_) {
-        int v_mean = static_cast<int>(sum_v / count);
-
-        // volver a coords de imagen completa (sumar ROI offset)
-        int u_full = u + roi.x;
-        int v_full = v_mean + roi.y;
-        pixels.emplace_back(u_full, v_full);
-      }
-    }
-
-    if (pixels.size() < 2) {
-      ROS_WARN_THROTTLE(1.0, "Not enough red pixels to form a path.");
+    // Trace skeleton
+    std::vector<cv::Point> ordered = traceSkeleton(skel);
+    if ((int)ordered.size() < 10) {
+      ROS_WARN_THROTTLE(1.0, "Skeleton too small to be traceable.");
+      dbg_pub_.publish(cv_bridge::CvImage(msg->header, "bgr8", dbg_aruco).toImageMsg());
       return;
     }
 
-    // 5) Píxel -> 3D (Z constante)
-    const ros::Time stamp = ros::Time::now();
+    // Sample points (back to full image coords by adding ROI offset)
+    std::vector<cv::Point2f> sampled_px;
+    sampled_px.reserve(ordered.size() / std::max(1, sample_step_px_) + 1);
 
+    for (int i = 0; i < (int)ordered.size(); i += std::max(1, sample_step_px_)) {
+      sampled_px.emplace_back((float)(ordered[i].x + roi.x), (float)(ordered[i].y + roi.y));
+    }
+    if (sampled_px.size() < 2) return;
+
+    // Pixel to paper meters using homography
+    std::vector<cv::Point2f> sampled_xy;
+    cv::perspectiveTransform(sampled_px, sampled_xy, H);
+
+    // Publish Path in the workspace frame (paper with Z=0)
     nav_msgs::Path path;
-    path.header.stamp = stamp;
+    path.header.stamp = msg->header.stamp;
     path.header.frame_id = frame_id_;
 
     visualization_msgs::Marker mk;
@@ -184,70 +353,108 @@ private:
     mk.pose.orientation.w = 1.0;
     mk.scale.x = mk.scale.y = mk.scale.z = 0.01;
     mk.color.a = 1.0;
-    mk.color.r = 1.0;
+    mk.color.b = 1.0;
 
-    for (const auto& px : pixels) {
-      const int u = px.x;
-      const int v = px.y;
-
-      const double Z = assumed_depth_m_;
-      const double X = (u - cx_) / fx_ * Z;
-      const double Y = (v - cy_) / fy_ * Z;
+    for (size_t i = 0; i < sampled_xy.size(); ++i) {
+      const double X = sampled_xy[i].x;
+      const double Y = sampled_xy[i].y;
 
       geometry_msgs::PoseStamped ps;
       ps.header = path.header;
       ps.pose.position.x = X;
       ps.pose.position.y = Y;
-      ps.pose.position.z = Z;
+      ps.pose.position.z = 0.0;   // on paper plane
       ps.pose.orientation.w = 1.0;
       path.poses.push_back(ps);
 
       geometry_msgs::Point p;
-      p.x = X; p.y = Y; p.z = Z;
+      p.x = X; p.y = Y; p.z = 0.0;
       mk.points.push_back(p);
     }
 
     path_pub_.publish(path);
     marker_pub_.publish(mk);
+
+    // Show skeleton (green) + aruco detection
+    cv::Mat dbg = dbg_aruco.clone();
+    for (int y = 0; y < skel.rows; ++y) {
+      const uint8_t* row = skel.ptr<uint8_t>(y);
+      for (int x = 0; x < skel.cols; ++x) {
+        if (row[x] > 0) {
+          int xx = x + roi.x;
+          int yy = y + roi.y;
+          if (inBounds(xx, yy, dbg.cols, dbg.rows)) {
+            dbg.at<cv::Vec3b>(yy, xx) = cv::Vec3b(0, 255, 0);
+          }
+        }
+      }
+    }
+
+    // Draw sampled points (red)
+    for (const auto& p : sampled_px) {
+      cv::circle(dbg, p, 2, cv::Scalar(0, 0, 255), -1);
+    }
+
+    dbg_pub_.publish(cv_bridge::CvImage(msg->header, "bgr8", dbg).toImageMsg());
   }
 
 private:
   ros::NodeHandle nh_;
+  image_transport::ImageTransport it_;
+  image_transport::Subscriber img_sub_;
+
   ros::Publisher path_pub_;
   ros::Publisher marker_pub_;
-  ros::Timer timer_;
 
-  // Video
-  bool use_video_file_{true};
-  std::string video_path_;
-  double video_fps_{30.0};
-  bool loop_{true};
-  cv::VideoCapture cap_;
+  image_transport::Publisher dbg_pub_;
+  image_transport::Publisher mask_pub_;
+  image_transport::Publisher skel_pub_;
 
-  std::string frame_id_{"camera_optical_frame"};
-  double assumed_depth_m_{0.6};
+  std::string image_topic_, frame_id_;
 
-  // Intrínsecos (dummy)
-  double fx_{600.0}, fy_{600.0}, cx_{0.0}, cy_{0.0};
-  bool have_size_intrinsics_{false};
 
-  // Detection params
-  int step_u_{6};
-  int min_red_pixels_{25};
+  // paper magnitudes
+  double paper_w_m_ = 0.210;
+  double paper_h_m_ = 0.297;
 
-  int h1_low_{0}, h1_high_{10};
-  int h2_low_{170}, h2_high_{179};
-  int s_low_{80}, v_low_{80};
+  // Aruco parameters
+  double aruco_marker_size_ = 0.06;
+  double paper_w1_margin_offset_ = 0.015;
+  double paper_h1_margin_offset_ = 0.018;
+  double paper_w2_margin_offset_ = 0.015;
+  double paper_h2_margin_offset_ = 0.018;
+  double paper_w3_margin_offset_ = 0.015;
+  double paper_h3_margin_offset_ = 0.018;
+  double paper_w4_margin_offset_ = 0.015;
+  double paper_h4_margin_offset_ = 0.018;
+  
 
-  int roi_x_{0}, roi_y_{0}, roi_w_{0}, roi_h_{0};
-  int morph_ksize_{5};
+  // aruco parameters
+  int aruco_dict_id_ = (int)cv::aruco::DICT_4X4_50;
+  int id_tl_ = 0, id_tr_ = 1, id_bl_ = 2, id_br_ = 3;
+  cv::Ptr<cv::aruco::Dictionary> dict_;
+  cv::Ptr<cv::aruco::DetectorParameters> params_;
+
+  // hsv values
+  int h_low_ = 75, h_high_ = 130;
+  int s_low_ = 20, v_low_ = 40;
+
+  // roi (optional)
+  int roi_x_ = 0, roi_y_ = 0, roi_w_ = 0, roi_h_ = 0;
+
+  // morph
+  int morph_ksize_ = 3;
+
+  // sampling step
+  int sample_step_px_ = 6;
 };
 
 int main(int argc, char** argv)
 {
-  ros::init(argc, argv, "weld_line_vision");
+  ros::init(argc, argv, "weld_line_vision_node");
+  //ros::init(argc, argv, "weld_line_vision_aruco");
   ros::NodeHandle nh("~");
-  RedLineToPathVideo node(nh);
+  TrajectoryGenerator node(nh);
   ros::spin();
   return 0;
 }

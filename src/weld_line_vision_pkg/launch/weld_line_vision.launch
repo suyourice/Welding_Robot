@@ -1,12 +1,21 @@
 <launch>
+  <arg name="video_device" default="/dev/video0" />
+  <arg name="image_width" default="640" />
+  <arg name="image_height" default="480" />
+  <arg name="pixel_format" default="yu12" />
+  <arg name="framerate" default="30" />
+  <arg name="io_method" default="read" />
+
   <node pkg="tf2_ros" type="static_transform_publisher" name="world_to_camera"
         args="0 0 0 0 0 0 world camera_optical_frame" />
 
   <node pkg="usb_cam" type="usb_cam_node" name="droidcam" output="screen">
-    <param name="video_device" value="/dev/video0"/> <!-- configure according to DroidCam -->
-    <param name="image_width" value="640"/>
-    <param name="image_height" value="480"/>
-    <param name="pixel_format" value="yu12"/>
+    <param name="video_device" value="$(arg video_device)"/>
+    <param name="image_width" value="$(arg image_width)"/>
+    <param name="image_height" value="$(arg image_height)"/>
+    <param name="pixel_format" value="$(arg pixel_format)"/>
+    <param name="framerate" value="$(arg framerate)"/>
+    <param name="io_method" value="$(arg io_method)"/>
     <param name="camera_frame_id" value="camera_optical_frame"/>
   </node>
 

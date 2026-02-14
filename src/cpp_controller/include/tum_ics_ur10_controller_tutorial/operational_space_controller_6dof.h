@@ -12,7 +12,6 @@
 #include <geometry_msgs/TransformStamped.h>
 #include <tf2_msgs/TFMessage.h>
 #include <nav_msgs/Path.h>
-
 namespace tum_ics_ur_robot_lli
 {
   namespace RobotControllers
@@ -74,15 +73,10 @@ namespace tum_ics_ur_robot_lli
       ros::Publisher tf_pub_;
 
       // Gain matrices (3x3 for Cartesian control)
-      Matrix3d Kp_PD_;       // Position proportional gain
+      Matrix3d Kp_PD_;
       Matrix3d Kd_PD_;
-      Matrix3d Kp_rot_;      // Orientation proportional gain (3x3)
-      Matrix6d Kreg_PD_;     // 6x6 for joint space regularization
-      Matrix6d Kreg_PD_cart_;
-
-      // Desired orientation (latched for fixed-orientation control)
-      Eigen::Matrix3d R_des_w_;       // desired orientation in world frame
-      bool R_des_initialized_;
+      Matrix6d Kreg_PD_;  // 6x6 for joint space regularization
+      Matrix3d Kreg_PD_cart_;
 
       Matrix3d Kp_PID_;
       Matrix3d Kd_PID_;
@@ -134,6 +128,13 @@ namespace tum_ics_ur_robot_lli
       nav_msgs::Path traj_path_msg_;
       std::size_t traj_max_points_;
 
+      // Weld path tracking
+      ros::Subscriber weld_path_sub_;
+      ros::Publisher weld_traj_pub_;
+      nav_msgs::Path weld_traj_path_msg_;
+      std::size_t weld_traj_max_points_;
+      std::size_t weld_path_idx_;  // Current waypoint index for tracking
+
       // UR10 DH parameters (stored internally for self-contained kinematics)
       // Standard UR10 parameters
       double d1_, a2_, a3_, d4_, d5_, d6_;
@@ -176,10 +177,11 @@ namespace tum_ics_ur_robot_lli
                    double x, double y, double z);
 
       // Trajectory generation
+
+      double jointControl(const Vector6d &q, double gain);
       void generateTrajectory(double t, 
                               Vector6d& q_des, Vector6d& qdot_des, Vector6d& qddot_des,
-                              Vector3d& x_des, Vector3d& xdot_des, Vector3d& xddot_des,
-                              Eigen::Matrix3d& R_des, Vector3d& omega_des);
+                              Vector3d& x_des, Vector3d& xdot_des, Vector3d& xddot_des);
 
       // Controllers
       Vector6d jointSpaceController(const JointState& state,
@@ -194,8 +196,6 @@ namespace tum_ics_ur_robot_lli
                                          const Vector3d& x_des,
                                          const Vector3d& xdot_des,
                                          const Vector3d& xddot_des,
-                                         const Eigen::Matrix3d& R_des,
-                                         const Vector3d& omega_des,
                                          double dt);
 
       // Helper functions
@@ -208,20 +208,12 @@ namespace tum_ics_ur_robot_lli
       Eigen::Matrix<double, 6, 6> computeJacobian(const Vector6d& q);
       Eigen::Matrix<double, 6, 6> computeJacobianDotTranslational(const Vector6d& q, const Vector6d& qp);
       Vector6d computeYr_theta(const Vector6d& q, const Vector6d& qdot, const Vector6d& qrdot, const Vector6d& qrddot);
-
+      Vector6d computeReferenceTorques(const Vector6d &q, const Vector6d &qdot, Vector6d &qdotr, Vector6d &qddotr);
       Vector3d getEndEffectorPosition(const Vector6d& q);
-      Eigen::Matrix3d getEndEffectorRotation(const Vector6d& q);
       Vector3d getEndEffectorVelocity(const Vector6d& q, const Vector6d& qp);
-      Vector3d getEndEffectorAngularVelocity(const Vector6d& q, const Vector6d& qp);
 
-      // Orientation error helpers
-      static Vector3d rotationLog(const Eigen::Matrix3d& R);
-
-      // Jacobian extraction helpers
-      Eigen::Matrix<double, 3, 6> extractLinearJacobian(const Eigen::Matrix<double, 6, 6>& J_full);
-      Eigen::Matrix<double, 3, 6> extractAngularJacobian(const Eigen::Matrix<double, 6, 6>& J_full);
-      Eigen::Matrix<double, 3, 6> extractLinearJacobianDot(const Eigen::Matrix<double, 6, 6>& Jdot_full);
-      Eigen::Matrix<double, 3, 6> extractAngularJacobianDot(const Eigen::Matrix<double, 6, 6>& Jdot_full);
+      // Weld path callback
+      void weldPathCallback(const nav_msgs::Path::ConstPtr& msg);
     };
 
   } // namespace RobotControllers

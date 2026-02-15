@@ -350,7 +350,7 @@ namespace tum_ics_ur_robot_lli
         control_space_ = ControlSpace::CARTESIAN;
         //last_t_ = ros::Time::now().toSec();
         last_q_ = q_;
-        //last_X_ = X_;
+        last_X_ = X_;
       }
       else if (t_elapsed > t_INIT_ + t_LINEAR_ && 
                current_state_ == State::LINEAR)
@@ -359,7 +359,8 @@ namespace tum_ics_ur_robot_lli
         control_space_ = ControlSpace::CARTESIAN;
         //last_t_ = ros::Time::now().toSec();
         last_q_ = q_;
-        //last_X_ = X_;
+        last_X_ = X_;
+        last_X_(2) -= admittance_filter_->update(0, last_q_)(2);
       }
       else if (t_elapsed > t_INIT_ && current_state_ == State::INIT)
       {
@@ -368,7 +369,7 @@ namespace tum_ics_ur_robot_lli
         //last_t_ = t_elapsed + t0_;
         last_t_ = ros::Time::now().toSec();
         last_q_ = q_;
-        //last_X_ = X_;
+        last_X_ = X_;
       }
 
       // If state changed, update transition variables
@@ -405,8 +406,8 @@ namespace tum_ics_ur_robot_lli
         // FIXED: Use consistent time source! t_elapsed is based on time.tD(), not ros::Time::now()
         // We need to store the controller time at transition, not wall clock time
         last_t_ = t_elapsed + t0_;  // Convert back to absolute controller time
-        // last_q_ = q_;
-        last_X_ = X_;
+        last_q_ = q_;
+        //last_X_ = X_;
       }
     }
     void OperationalSpaceController6DOF::generateTrajectory(double t,
@@ -462,9 +463,10 @@ namespace tum_ics_ur_robot_lli
       {
         // Linear interpolation in Cartesian space to tracking start position
         x_des = last_X_ + ((track_pos_cartesian - last_X_) / t_LINEAR_) * offset;
-
+        x_des(2) = last_X_(2); // Keep Z constant at desired valuelast_X_
         // NOTE: adding xdot_des here didnt change anything?
         xdot_des = (track_pos_cartesian - last_X_) / t_LINEAR_;
+        xdot_des(2) = 0; // No velocity in Z direction during linear phase
         break;
       }
       //ROS_INFO_STREAM_THROTTLE(0.5, "track_pos_cartesian - last_X_) / t_LINEAR_" << ((track_pos_cartesian - last_X_) / t_LINEAR_));
@@ -475,12 +477,12 @@ namespace tum_ics_ur_robot_lli
         // At t=0 (offset=0), theta=0, and we want x_des = last_X_ (where LINEAR ended)
         // Circle in XY plane with Z oscillation
         double theta = omega * offset;
-        
         // Circle centered at orbital_center_, radius = circle_radius_
         // At theta=0: x = center + radius*cos(0) = center + radius
         // So orbital_center_ was set to last_X_ - [radius, 0, 0] in updateStateMachine
         x_des(0) = orbital_center_(0) + circle_radius_ * std::cos(theta);
         x_des(1) = orbital_center_(1) + circle_radius_ * std::sin(theta);
+        x_des(2) = last_X_(2);
         //x_des(2) = orbital_center_(2) + vertical_amplitude_ * std::sin(omega_z * theta);
         //x_des(2) = orbital_center_(2);
 

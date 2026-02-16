@@ -100,7 +100,7 @@ namespace tum_ics_ur_robot_lli
       use_admittance_ = true;  // Disabled by default, enable via parameter
 
       // subscribe to nav_msgs/Path "weld_path"
-      weld_path_sub_ = nh_.subscribe("/weld_path", 1, &OperationalSpaceController6DOF::weldPathCallback, this);
+      weld_path_sub_ = nh_.subscribe("/weld_line_vision/weld_path", 1, &OperationalSpaceController6DOF::weldPathCallback, this);
     }
 
     OperationalSpaceController6DOF::~OperationalSpaceController6DOF()
@@ -234,7 +234,10 @@ namespace tum_ics_ur_robot_lli
       publishTF_raw("world", "ee_link", X_(0), X_(1), X_(2));
       // Calculate elapsed time
       double t_elapsed = time.tD() - t0_;
-      double dt = 0.02; // Assume 500Hz control loop (adjust as needed)
+      double dt = time.tD() - dt_acc_; // Assume 500Hz control loop (adjust as needed)
+      dt_acc_ = time.tD();
+      //double dt = 0.02; 
+
 
       // Update state machine
       updateStateMachine(t_elapsed);
@@ -363,7 +366,7 @@ namespace tum_ics_ur_robot_lli
         control_space_ = ControlSpace::CARTESIAN;
         //last_t_ = ros::Time::now().toSec();
         last_q_ = q_;
-        //last_X_ = X_;
+        last_X_ = X_;
       }
       else if (t_elapsed > t_INIT_ + t_LINEAR_ && 
                current_state_ == State::LINEAR)
@@ -372,7 +375,9 @@ namespace tum_ics_ur_robot_lli
         control_space_ = ControlSpace::CARTESIAN;
         //last_t_ = ros::Time::now().toSec();
         last_q_ = q_;
-        //last_X_ = X_;
+        last_X_ = X_;
+        last_X_(2) -= admittance_filter_->update(0, last_q_)(2);
+
       }
       else if (t_elapsed > t_INIT_ && current_state_ == State::INIT)
       {
@@ -381,7 +386,7 @@ namespace tum_ics_ur_robot_lli
         //last_t_ = t_elapsed + t0_;
         last_t_ = ros::Time::now().toSec();
         last_q_ = q_;
-        //last_X_ = X_;
+        last_X_ = X_;
       }
 
       // If state changed, update transition variables
@@ -433,8 +438,8 @@ namespace tum_ics_ur_robot_lli
         // FIXED: Use consistent time source! t_elapsed is based on time.tD(), not ros::Time::now()
         // We need to store the controller time at transition, not wall clock time
         last_t_ = t_elapsed + t0_;  // Convert back to absolute controller time
-        // last_q_ = q_;
-        last_X_ = X_;
+        last_q_ = q_;
+        //last_X_ = X_;
       }
     }
     void OperationalSpaceController6DOF::generateTrajectory(double t,
@@ -451,7 +456,7 @@ namespace tum_ics_ur_robot_lli
       // Get track position in Cartesian space (compute FK for start_track_pose_)
       Vector3d track_pos_cartesian = getEndEffectorPosition(start_track_pose_);
       // end effector height = 49-20 = 29cm, difference between base and tabel = table 8cm lower
-      track_pos_cartesian << -0.65, 0.0, 0.29-0.09-0.02; // Override with fixed position for testing
+      track_pos_cartesian << -0.65, 0.0, 0.29-0.09-0.045; // Override with fixed position for testing
 
       double omega = 2.0 * M_PI / t_TRACK_SLOW_;
       double omega_z = omega * 15.0;
@@ -490,9 +495,11 @@ namespace tum_ics_ur_robot_lli
       {
         // Linear interpolation in Cartesian space to tracking start position
         x_des = last_X_ + ((track_pos_cartesian - last_X_) / t_LINEAR_) * offset;
-
+        x_des(2) = last_X_(2); // Keep Z constant at desired valuelast_X_
         // NOTE: adding xdot_des here didnt change anything?
         xdot_des = (track_pos_cartesian - last_X_) / t_LINEAR_;
+        xdot_des(2) = 0; // No velocity in Z direction during linear phase
+
         break;
       }
       //ROS_INFO_STREAM_THROTTLE(0.5, "track_pos_cartesian - last_X_) / t_LINEAR_" << ((track_pos_cartesian - last_X_) / t_LINEAR_));
@@ -564,7 +571,7 @@ namespace tum_ics_ur_robot_lli
         x_des(0) = orbital_center_(0) ;//+ circle_radius_ * std::cos(theta);
         x_des(1) = orbital_center_(1);// + circle_radius_ * std::sin(theta);
         //x_des(2) = orbital_center_(2) + vertical_amplitude_ * std::sin(omega_z_fast * theta);
-        x_des(2) = orbital_center_(2);
+        //x_des(2) = orbital_center_(2);
 
         xdot_des(0) =0 ;// -circle_radius_ * omega_fast * std::sin(theta);
         xdot_des(1) = 0;//circle_radius_ * omega_fast * std::cos(theta);
@@ -645,10 +652,10 @@ namespace tum_ics_ur_robot_lli
       Vector3d x_des_modified = x_des;
       Vector3d xdot_des_modified = xdot_des;
       Vector3d xddot_des_modified = xddot_des;
-      Eigen::Matrix<double, 3, 3> selectionMatrixAdmittance = Matrix3d::Zero();
-      selectionMatrixAdmittance << 0, 0, 0,
-                                   0, 0, 0,
-                                   0, 0, 1;
+      Eigen::Matrix<double, 3, 3> selectionMatrixAdmittance = Matrix3d::Identity();
+      // selectionMatrixAdmittance << 1, 0, 0,
+      //                              0, 1, 0,
+      //                              0, 0, 1;
       if (use_admittance_ && admittance_filter_)
       {
         // Debug: Check joint configuration before passing to admittance filter
@@ -674,10 +681,10 @@ namespace tum_ics_ur_robot_lli
           Vector3d xddot_offset = admittance_filter_->getAccelerationOffset();
 
           // Modify desired trajectory with admittance offset
-          x_des_modified = x_des + selectionMatrixAdmittance * x_offset;
-          xdot_des_modified = xdot_des + selectionMatrixAdmittance * xdot_offset;
+          x_des_modified = x_des + x_offset;//selectionMatrixAdmittance * x_offset;
+          xdot_des_modified = xdot_des + xdot_offset;//selectionMatrixAdmittance * xdot_offset;
           // NOTE: Adding xddot_des_modified let joint velocities explode
-          xddot_des_modified = xddot_des + selectionMatrixAdmittance * xddot_offset;
+          xddot_des_modified = xddot_des + xddot_offset;//selectionMatrixAdmittance * xddot_offset;
           ROS_INFO_STREAM_THROTTLE(0.5, "[ADMITTANCE] x_offset=" << x_offset.transpose() 
                                    << " xdot_offset=" << xdot_offset.transpose() 
                                    << " xddot_offset=" << xddot_offset.transpose());
@@ -691,7 +698,10 @@ namespace tum_ics_ur_robot_lli
             static_cast<float>(x_offset(2)),
             static_cast<float>(F_ext(0)),
             static_cast<float>(F_ext(1)),
-            static_cast<float>(F_ext(2))
+            static_cast<float>(F_ext(2)), 
+            static_cast<float>(xddot_offset(0)),
+            static_cast<float>(xddot_offset(1)),
+            static_cast<float>(xddot_offset(2))
           };
           admittance_pub_.publish(adm_msg);
         }
